@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!src/
+!src/**
+!deploy/
+!deploy/requirements*.lock
+**/__pycache__/
+!configs/
+!configs/config.yaml

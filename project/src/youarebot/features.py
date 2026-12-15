@@ -1,7 +1,12 @@
 """Признаки поверх таблицы участников: позиция во времени, стиль, эмбеддинги, kNN по репликам, таблица сообщений."""
+import hashlib
+from functools import lru_cache
 import pickle
+import tempfile
 import re
 from pathlib import Path
+
+import os
 
 import numpy as np
 import pandas as pd
@@ -59,6 +64,12 @@ def join_by_participant(table: pd.DataFrame, d: pd.DataFrame) -> pd.DataFrame:
 
 # ---------- эмбеддинги реплик ----------
 
+MODEL_REVISIONS = {
+    "cointegrated/rubert-tiny2": "e8ed3b0c8bbf4fb6984c3de043bf7d2f4e5969ae",
+    "intfloat/multilingual-e5-base": "d128750597153bb5987e10b1c3493a34e5a4502a",
+}
+
+
 
 def short_name(model_name: str) -> str:
     return model_name.split("/")[-1]
@@ -66,25 +77,51 @@ def short_name(model_name: str) -> str:
 
 def compute_embeddings(dialogs: dict, model_name: str, cache_dir, device, batch_size) -> dict:
     """{текст реплики: вектор}. Кэшируется в cache_dir/emb_<model>.pkl."""
-    path = Path(cache_dir) / f"emb_{short_name(model_name)}.pkl"
+    texts = sorted({m["text"] for ms in dialogs.values() for m in ms})
+    digest = hashlib.sha256()
+    for text in [model_name, MODEL_REVISIONS.get(model_name, ""), device, str(batch_size), *texts]:
+        encoded = text.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    path = Path(cache_dir) / f"emb_{short_name(model_name)}_{digest.hexdigest()}.pkl"
     if path.exists():
-        with open(path, "rb") as f:
+        with path.open("rb") as f:
             return pickle.load(f)
+
+    emb = encode_texts(texts, model_name, device, batch_size)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            pickle.dump(emb, f)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+    return emb
+
+
+def encode_texts(texts, model_name, device, batch_size):
+    if model_name == "demo-hash":
+        from sklearn.feature_extraction.text import HashingVectorizer
+
+        vectors = HashingVectorizer(analyzer="char", ngram_range=(2, 4), n_features=64,
+                                    dtype=np.float32).transform(texts).toarray()
+    else:
+        vectors = sentence_encoder(model_name, device).encode(
+            ["query: " + t if "e5" in model_name else t for t in texts],
+            batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False,
+        )
+    return dict(zip(texts, vectors))
+
+
+@lru_cache(maxsize=3)
+def sentence_encoder(model_name, device):
     import torch
     from sentence_transformers import SentenceTransformer
 
     if device == "mps" and not torch.backends.mps.is_available():
         device = "cpu"
-    texts = sorted({m["text"] for ms in dialogs.values() for m in ms})
-    prefix = "query: " if "e5" in model_name else ""
-    model = SentenceTransformer(model_name, device=device)
-    E = model.encode([prefix + t for t in texts], batch_size=batch_size, normalize_embeddings=True,
-                     show_progress_bar=False)
-    emb = dict(zip(texts, E))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        pickle.dump(emb, f)
-    return emb
+    return SentenceTransformer(model_name, device=device, revision=MODEL_REVISIONS.get(model_name))
 
 
 def participant_embeddings(dialogs: dict, E: dict):
@@ -149,7 +186,7 @@ def knn_features(dialogs, E, ref, query, ks, temperature):
 class MessageTable:
     """Все сообщения (train+test) с контекстом и TF-IDF-матрицей для логрега на уровне сообщений."""
 
-    def __init__(self, dialogs: dict, c: dict):
+    def __init__(self, dialogs: dict, c: dict, vectorizers=None):
         rows = []
         for d, ms in dialogs.items():
             for i, m in enumerate(ms):
@@ -163,11 +200,15 @@ class MessageTable:
                 ))
         M = pd.DataFrame(rows)
         texts = M.text.tolist()
-        vc = TfidfVectorizer(analyzer="char_wb", ngram_range=tuple(c["char_ngram"]), min_df=c["char_min_df"],
-                             sublinear_tf=True, lowercase=False).fit(texts)
-        vw = TfidfVectorizer(ngram_range=tuple(c["word_ngram"]), sublinear_tf=True).fit(texts)
-        vp = TfidfVectorizer(analyzer="char_wb", ngram_range=tuple(c["prev_char_ngram"]), min_df=c["prev_min_df"],
-                             sublinear_tf=True).fit(texts)
+        if vectorizers is None:
+            vc = TfidfVectorizer(analyzer="char_wb", ngram_range=tuple(c["char_ngram"]), min_df=c["char_min_df"],
+                                 sublinear_tf=True, lowercase=False).fit(texts)
+            vw = TfidfVectorizer(ngram_range=tuple(c["word_ngram"]), sublinear_tf=True).fit(texts)
+            vp = TfidfVectorizer(analyzer="char_wb", ngram_range=tuple(c["prev_char_ngram"]), min_df=c["prev_min_df"],
+                                 sublinear_tf=True).fit(texts)
+            vectorizers = (vc, vw, vp)
+        self.vectorizers = vectorizers
+        vc, vw, vp = vectorizers
         meta = np.c_[M.idx.clip(0, 5) / 5, M.last_msg, M.is_final, M.idx == 0, M.prev == ""].astype(float)
         self.X = sp.hstack([vc.transform(M.text), vw.transform(M.text), c["prev_weight"] * vp.transform(M.prev),
                             sp.csr_matrix(meta)]).tocsr()

@@ -22,6 +22,8 @@ def parse_args():
     ap.add_argument("--no-cv", action="store_true", help="пропустить CV (только обучение и сабмит)")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
                     help="переопределить параметр конфига, например level2.n_seeds=3")
+    ap.add_argument("--tracking-uri", help="путь или URI хранилища MLflow")
+    ap.add_argument("--serving-dir", type=Path, help="опубликовать ONNX-релиз в новую папку")
     return ap.parse_args()
 
 
@@ -51,6 +53,8 @@ def file_md5(path):
 def main():
     args = parse_args()
     cfg = apply_overrides(load_config(args.config), args.set)
+    if args.tracking_uri:
+        cfg["mlflow"]["tracking_uri"] = args.tracking_uri
     if args.no_cv:
         cfg["cv"]["enabled"] = False
     limit_threads(cfg["resources"]["threads"])
@@ -62,9 +66,10 @@ def main():
     from sklearn.metrics import log_loss
     from sklearn.model_selection import StratifiedKFold
 
-    from .data import build_tables, load_raw
-    from .features import MessageTable, compute_embeddings, participant_embeddings, short_name, style_table
-    from .models import TextLR, run_stack
+    from .data import build_submission, build_tables, load_raw
+    from .features import compute_embeddings
+    from .models import run_stack
+    from .serving_features import build_context
 
     t0 = time.time()
     mlflow.set_tracking_uri(resolve_tracking_uri(cfg["mlflow"]["tracking_uri"]))
@@ -89,12 +94,7 @@ def main():
         embs = {m: compute_embeddings(dialogs, m, resolve(cfg["data"]["cache_dir"]), r["embed_device"],
                                       r["embed_batch_size"])
                 for m in sorted(set(ce["models"]) | {ce["sim_model"], cfg["level1"]["knn"]["model"]})}
-        emb_X = {m: participant_embeddings(dialogs, embs[m])[0] for m in ce["models"]}
-        emb_S = participant_embeddings(dialogs, embs[ce["sim_model"]])[1]
-        ctx = dict(dialogs=dialogs, emb_X=emb_X, emb_S=emb_S, E_knn=embs[cfg["level1"]["knn"]["model"]],
-                   style=style_table(dialogs),
-                   messages=MessageTable(dialogs, cfg["level1"]["message_lr"]),
-                   text_lr=TextLR(pd.concat([dtr.text_mine, dte.text_mine]).values, cfg))
+        ctx = build_context(dialogs, embs, pd.concat([dtr.text_mine, dte.text_mine]).values, cfg)
         log(f"признаки без меток готовы ({time.time() - t0:.0f}s)")
 
         # --- CV: внешние фолды по диалогам, внутри — полный пайплайн 1-го и 2-го уровня ---
@@ -124,14 +124,19 @@ def main():
 
         # --- обучение на всём train и предсказание теста ---
         te = dte.drop(columns="ID").assign(y=0)
-        pred, imp = run_stack(dtr, te, ctx, cfg)
-        ids = te.dialog_id + "_" + te.participant_index.astype(str)
-        sub = raw.ytest[["ID"]].copy()
-        sub["is_bot"] = sub.ID.map(dict(zip(ids, pred)))
-        assert len(sub) == len(raw.ytest) and sub.is_bot.notna().all(), "в сабмите не хватает ID"
+        fitted = {} if args.serving_dir else None
+        pred, imp = run_stack(dtr, te, ctx, cfg, fitted)
+        template = raw.submission_template if raw.submission_template is not None else raw.ytest
+        sub = build_submission(dte, pred, template)
         out = resolve(cfg["output"]["submission"])
         out.parent.mkdir(parents=True, exist_ok=True)
         sub.to_csv(out, index=False)
+
+        if fitted is not None:
+            from .export_onnx import publish_release
+
+            manifest = publish_release(args.serving_dir, fitted, cfg, dtr, pred, mode="competition")
+            mlflow.log_dict(manifest, "serving_manifest.json")
 
         mlflow.log_metric("n_features", len(imp))
         mlflow.log_metric("runtime_sec", time.time() - t0)

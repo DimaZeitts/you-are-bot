@@ -1,0 +1,80 @@
+name: youarebot
+services:
+  api:
+    image: ${API_IMAGE:-youarebot-api:local}
+    build:
+      context: .
+      target: ${IMAGE_TARGET:-demo}
+    environment:
+      TRITON_URL: http://triton:8000
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ${RELEASE_DIR:-./release/demo}:/release:ro
+      - hf-data:/home/app/.cache/huggingface
+    ports:
+      - "127.0.0.1:8080:8000"
+    depends_on: [triton, redis]
+
+  triton:
+    image: nvcr.io/nvidia/tritonserver:24.12-py3
+    command: ["tritonserver", "--model-repository=/models", "--strict-readiness=true",
+              "--exit-on-error=true", "--allow-grpc=false", "--allow-gpu-metrics=false"]
+    volumes:
+      - ${RELEASE_DIR:-./release/demo}/models:/models:ro
+    shm_size: 256mb
+    platform: linux/amd64
+
+  redis:
+    image: redis:7.4.3-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb",
+              "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redis-data:/data
+
+  monitor:
+    image: ${API_IMAGE:-youarebot-api:local}
+    command: ["uvicorn", "youarebot.drift:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DRIFT_INTERVAL_SECONDS: ${DRIFT_INTERVAL_SECONDS:-30}
+      DRIFT_MIN_SAMPLES: ${DRIFT_MIN_SAMPLES:-100}
+      DRIFT_WINDOW_SECONDS: ${DRIFT_WINDOW_SECONDS:-86400}
+    volumes:
+      - ${RELEASE_DIR:-./release/demo}:/release:ro
+    depends_on: [api, redis]
+
+  prometheus:
+    image: prom/prometheus:v3.3.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./deploy/alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+
+  grafana:
+    image: grafana/grafana:11.6.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-youarebot-local}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  redis-data:
+  hf-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:

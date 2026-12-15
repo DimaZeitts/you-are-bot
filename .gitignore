@@ -4,3 +4,15 @@ project/cache/
 project/results/
 __pycache__/
 .DS_Store
+**/.venv*/
+**/.pytest_cache/
+**/.coverage*
+**/coverage.xml
+**/pytest-of-*/
+project/release/*
+project/mlflow-production.db*
+.env
+.env.*
+project/mlruns/
+project/mlflow.db*
+project/competition-check.json

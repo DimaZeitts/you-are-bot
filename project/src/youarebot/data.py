@@ -20,6 +20,7 @@ class RawData:
     test: dict
     ytrain: pd.DataFrame
     ytest: pd.DataFrame
+    submission_template: pd.DataFrame | None = None
 
     @property
     def dialogs(self) -> dict:
@@ -32,7 +33,13 @@ def load_raw(data_dir) -> RawData:
         tr = json.load(f)
     with open(d / "test.json") as f:
         te = json.load(f)
-    return RawData(tr, te, pd.read_csv(d / "ytrain.csv"), pd.read_csv(d / "ytest.csv"))
+    template = d / "sample_submission.csv"
+    return RawData(
+        tr, te,
+        pd.read_csv(d / "ytrain.csv", dtype={"dialog_id": str}),
+        pd.read_csv(d / "ytest.csv", dtype={"dialog_id": str, "ID": str}),
+        pd.read_csv(template, dtype={"ID": str}) if template.is_file() else None,
+    )
 
 
 def participant_rows(dialogs: dict, ids) -> pd.DataFrame:
@@ -94,6 +101,10 @@ def participant_rows(dialogs: dict, ids) -> pd.DataFrame:
 def build_tables(raw: RawData):
     """train: строки участников с y; test: с ID. Строки идут в порядке json (он хронологический)."""
     ytr, yte = raw.ytrain, raw.ytest
+    for labels, dialogs in ((ytr, raw.train), (yte, raw.test)):
+        pairs = list(zip(labels.dialog_id, labels.participant_index))
+        if len(pairs) != len(set(pairs)) or set(pairs) != {(d, p) for d in dialogs for p in (0, 1)}:
+            raise ValueError("У каждого диалога нужна одна строка для каждой роли")
     dtr = participant_rows(raw.train, zip(ytr.dialog_id, ytr.participant_index))
     dtr["y"] = ytr.is_bot.values
     dte = participant_rows(raw.test, zip(yte.dialog_id, yte.participant_index))
@@ -103,3 +114,18 @@ def build_tables(raw: RawData):
     dtr = dtr.sort_values(["jpos", "participant_index"]).drop(columns="jpos").reset_index(drop=True)
     dte = dte.sort_values(["jpos", "participant_index"]).drop(columns="jpos").reset_index(drop=True)
     return dtr, dte
+
+
+def build_submission(test_rows, probabilities, template):
+    ids = test_rows["ID"]
+    template_ids = template["ID"]
+    probabilities = np.asarray(probabilities, dtype=float)
+    if ids.isna().any() or template_ids.isna().any() or not ids.is_unique or not template_ids.is_unique:
+        raise ValueError("В ytest.csv и шаблоне нужны уникальные непустые ID")
+    if set(ids) != set(template_ids):
+        raise ValueError("Наборы ID в ytest.csv и шаблоне различаются")
+    if (probabilities.shape != (len(ids),) or not np.isfinite(probabilities).all()
+            or not ((0 <= probabilities) & (probabilities <= 1)).all()):
+        raise ValueError("Для каждого ID нужна конечная вероятность в диапазоне [0, 1]")
+    predictions = pd.Series(probabilities, index=ids)
+    return pd.DataFrame({"ID": template_ids, "is_bot": template_ids.map(predictions)})

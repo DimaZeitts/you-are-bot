@@ -1,0 +1,37 @@
+groups:
+  - name: youarebot
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"api|triton|drift"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Недоступен scrape endpoint {{ $labels.job }}"
+      - alert: PredictionErrors
+        expr: |
+          sum(rate(bot_predictions_total{status=~"5.."}[5m])) / clamp_min(sum(rate(bot_predictions_total[5m])), 0.000001) > 0.05
+          and sum(increase(bot_predictions_total[5m])) >= 10
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Ошибки прогнозирования превышают 5%"
+      - alert: PredictionSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(bot_prediction_seconds_bucket[5m]))) > 0.5
+          and sum(increase(bot_predictions_total[5m])) >= 10
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 времени ответа превышает 500 мс"
+      - alert: DataDrift
+        expr: bot_drift_psi > 0.25 and on(job, instance) bot_drift_window_ready == 1
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "PSI выше 0.25 для {{ $labels.feature }}"
+      - alert: DriftJobStale
+        expr: bot_drift_job_error == 1 or time() - bot_drift_last_success_timestamp_seconds > 120
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Расчёт дрейфа завершился ошибкой или устарел"
